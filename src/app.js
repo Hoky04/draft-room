@@ -168,6 +168,19 @@ function reduce(s0, a, ctx) {
       g.blue = a.side === 'blue' ? a.slot : other(a.slot); g.phase = 'ready'; g.ready = { A: false, B: false };
       return { state: s };
     }
+    case 'edit': {
+      if (g.phase !== 'draft' && g.phase !== 'swap') return { err: 'phase' };
+      if (!can(slotOf(g, a.side))) return { err: 'droit' };
+      let n = -1, li = -1;
+      for (let i = 0; i < g.log.length; i++) { const [t, sd] = STEPS[i]; if (sd === a.side && t === a.kind) { n++; if (n === a.idx) { li = i; break; } } }
+      if (li < 0) return { err: 'index' };
+      const c = a.c || '';
+      if (a.kind === 'pick' && !c) return { err: 'champion' };
+      if (c && !BY[c]) return { err: 'champion' };
+      if (c && (g.log[li].c === c || g.log.some((x, i) => i !== li && x.c === c) || lockedFor(s, s.games.length - 1).has(c))) return { err: 'indisponible' };
+      g.log[li].c = c;
+      return { state: s };
+    }
     case 'undo': {
       if (!s.solo || !g.log.length || (g.phase !== 'draft' && g.phase !== 'swap')) return { err: 'phase' };
       g.log.pop(); g.phase = 'draft'; g.sr = { blue: false, red: false }; g.perm = { blue: [0, 1, 2, 3, 4], red: [0, 1, 2, 3, 4] };
@@ -232,12 +245,13 @@ const mySlots = () => !ENT ? [] : ENT.slot === 'both' ? ['A', 'B'] : (ENT.slot =
 const ctx = () => ({ now: nowMs(), slots: mySlots() });
 const mkToken = sl => sl === 'B' ? ENT.tokB : ENT.tokA;
 
-const ui = { view: 'home', sel: null, swapSel: null, hide: false, role: null, q: '', menu: false, setup: false, del: null, filter: 'all', vg: null, expKey: '' };
+const ui = { view: 'home', sel: null, swapSel: null, hide: false, role: null, q: '', menu: false, setup: false, del: null, filter: 'all', vg: null, expKey: '', edit: null };
 let tiles = [], gridEl = null, searchEl = null;
 
 function afterState() {
   if (ENT) { ENT.cache = ST; saveDB(); }
-  if (ui.sel && (!ST || unavailable(ui.sel) || !myTurn())) ui.sel = null;
+  if (ST && ui.edit) { const g = lastG(ST); if ((g.phase !== 'draft' && g.phase !== 'swap') || !ctl(g, ui.edit.side)) ui.edit = null; }
+  if (ui.sel && (!ST || unavailable(ui.sel) || !canSelect())) ui.sel = null;
   ui.swapSel = null;
 }
 function setState(st, rev) { ST = st; if (rev != null) REV = rev; afterState(); }
@@ -284,6 +298,7 @@ const viewIdx = () => (ui.vg != null && ui.vg < ST.games.length) ? ui.vg : lastI
 const isLive = () => viewIdx() === lastIdx();
 function ctl(g, side) { return isLive() && g.blue != null && mySlots().includes(slotOf(g, side)); }
 function curStep() { const g = lastG(ST); return g.phase === 'draft' && g.log.length < STEPS.length ? STEPS[g.log.length] : null; }
+function canSelect() { return !!ST && (myTurn() || (!!ui.edit && isLive())); }
 function myTurn() { if (!ST) return false; const st = curStep(); return !!st && isLive() && ctl(lastG(ST), st[1]); }
 function unavailable(id) { const gi = viewIdx(), g = ST.games[gi]; return usedIn(g).has(id) || lockedFor(ST, gi).has(id); }
 function remaining(g) {
@@ -295,8 +310,12 @@ const total = g => g.phase === 'swap' ? ST.swap : ST.timer;
 const baseUrl = () => location.href.split('#')[0];
 
 /* ---------- actions d'interface ---------- */
-function select(id) { if (!myTurn() || unavailable(id)) return; ui.sel = ui.sel === id ? null : id; render(); }
+function select(id) { if (!canSelect() || unavailable(id)) return; ui.sel = ui.sel === id ? null : id; render(); }
 function lockSel(skip) {
+  if (ui.edit) {
+    const e = ui.edit; if (e.kind === 'pick' && !ui.sel) return;
+    const c = ui.sel || ''; ui.edit = null; ui.sel = null; dispatch({ t: 'edit', side: e.side, kind: e.kind, idx: e.idx, c }); return;
+  }
   const st = curStep(); if (!st || !myTurn()) return;
   const c = skip ? '' : (ui.sel || ''); if (st[0] === 'pick' && !c) return;
   ui.sel = null; dispatch({ t: 'step', side: st[1], c });
@@ -428,11 +447,16 @@ function renderDraft() {
   /* bans : écart entre le 2e et le 3e à gauche, entre le 3e et le 4e à droite */
   const banSlot = (k, i) => {
     const id = d.bans[k][i];
-    const isAct = st && st[0] === 'ban' && st[1] === k && d.bans[k].length === i;
-    const cls = 'ban ' + k + (isAct ? ' act' : '') + (id ? ' f' : '');
-    if (id) return h('div', { class: cls, title: BY[id].name }, h('img', { src: BY[id].icon, alt: BY[id].name }));
-    if (isAct && ui.sel && myTurn()) return h('div', { class: cls + ' ghost' }, h('img', { src: BY[ui.sel].icon, alt: '' }));
-    return h('div', { class: cls });
+    const isNext = st && st[0] === 'ban' && st[1] === k && d.bans[k].length === i;
+    const editing = ui.edit && ui.edit.kind === 'ban' && ui.edit.side === k && ui.edit.idx === i;
+    const played = i < d.bans[k].length;
+    const canEdit = live && played && (g.phase === 'draft' || g.phase === 'swap') && ctl(g, k);
+    const isAct = isNext || editing;
+    const cls = 'ban ' + k + (isAct ? ' act' : '') + (id && !(editing && ui.sel) ? ' f' : '') + (canEdit ? ' can' : '');
+    const ev = canEdit ? { role: 'button', tabindex: '0', title: id ? 'Modifier ce ban (' + BY[id].name + ')' : 'Ajouter un ban à la place du passage', onclick: () => { ui.edit = editing ? null : { side: k, kind: 'ban', idx: i }; ui.sel = null; render(); } } : { title: id ? BY[id].name : null };
+    if (isAct && ui.sel && canSelect()) return h('div', Object.assign({ class: cls + ' ghost' }, ev), h('img', { src: BY[ui.sel].icon, alt: '' }));
+    if (id) return h('div', Object.assign({ class: cls }, ev), h('img', { src: BY[id].icon, alt: BY[id].name }));
+    return h('div', Object.assign({ class: cls }, ev));
   };
   const bansBox = k => { const b = h('div', { class: 'bans ' + k }); for (let i = 0; i < 5; i++) { if ((k === 'blue' && i === 2) || (k === 'red' && i === 3)) b.append(h('span', { class: 'gap' })); b.append(banSlot(k, i)); } return b; };
   const stText = !live ? 'Game terminée' : ({
@@ -455,11 +479,18 @@ function renderDraft() {
     const isAct = st && st[0] === 'pick' && st[1] === k && nextIdx === i;
     const swapMode = live && g.phase === 'swap' && ctl(g, k);
     const picked = swapMode && ui.swapSel && ui.swapSel.side === k && ui.swapSel.i === i;
-    const el = h('div', { class: `pcard${id ? ' fill' : ''}${isAct ? ' act' : ''}${swapMode ? ' swap' : ''}${picked ? ' swsel' : ''}`,
+    const oi = (g.phase === 'swap' || g.phase === 'done') ? g.perm[k][i] : i;
+    const canEdit = live && !!id && (g.phase === 'draft' || g.phase === 'swap') && ctl(g, k);
+    const editing = ui.edit && ui.edit.kind === 'pick' && ui.edit.side === k && ui.edit.idx === oi;
+    const el = h('div', { class: `pcard${id ? ' fill' : ''}${isAct || editing ? ' act' : ''}${swapMode ? ' swap' : ''}${picked ? ' swsel' : ''}`,
       onclick: swapMode ? () => swapClick(k, i) : null, title: swapMode ? 'Clique deux champions pour les échanger' : null },
       h('div', { class: 'pn' }, t.players[i] || ROLE_FR[ROLES[i]]),
       h('span', { class: 'rc' }, roleIcon(ROLES[i])));
-    if (id) el.append(h('img', { class: 'sp', src: BY[id].splash, alt: '' }), h('div', { class: 'cn' }, BY[id].name));
+    if (canEdit) el.append(h('button', { class: 'ed', type: 'button', title: 'Modifier ce pick', 'aria-label': 'Modifier le pick ' + BY[id].name,
+      onclick: e => { e.stopPropagation(); ui.edit = editing ? null : { side: k, kind: 'pick', idx: oi }; ui.sel = null; ui.swapSel = null; render(); },
+      html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l4-1 11-11-3-3L5 16z"/></svg>' }));
+    if (editing && ui.sel) { el.classList.add('ghost', 'fill'); el.append(h('img', { class: 'sp', src: BY[ui.sel].splash, alt: '' }), h('div', { class: 'cn' }, BY[ui.sel].name)); }
+    else if (id) el.append(h('img', { class: 'sp', src: BY[id].splash, alt: '' }), h('div', { class: 'cn' }, BY[id].name));
     else if (isAct && ui.sel && myTurn()) { el.classList.add('ghost', 'fill'); el.append(h('img', { class: 'sp', src: BY[ui.sel].splash, alt: '' }), h('div', { class: 'cn' }, BY[ui.sel].name)); }
     else el.append(h('div', { class: 'ri' }, roleIcon(ROLES[i])));
     return el;
@@ -474,11 +505,18 @@ function renderClock(g, vi, live, st, rem) {
   const s = ST, clock = h('div', { class: 'clock' }), col = h('div', { class: 'col' });
   const slots = mySlots();
   const num = r => h('div', { class: 'num' + (r <= 5 ? ' low' : '') }, Math.max(0, Math.ceil(r)));
+  const editBox = () => {
+    const e = ui.edit; const lbl = e.kind === 'ban' ? (ui.sel ? 'Changer le ban' : 'Retirer le ban') : 'Changer le pick';
+    return [h('div', { class: 'hint' }, e.kind === 'ban' ? 'Choisis un autre champion à bannir.' : 'Choisis un autre champion.'),
+      h('button', { class: 'btn primary', disabled: e.kind === 'pick' && !ui.sel, onclick: () => lockSel() }, lbl),
+      h('button', { class: 'btn', onclick: () => { ui.edit = null; ui.sel = null; render(); } }, 'Annuler')];
+  };
   if (!live) {
     clock.append(h('div', { class: 'step' }, g.win ? 'Victoire ' + teamName(g.win) : 'Sans résultat'));
   } else if (g.phase === 'draft') {
     clock.append(s.timer ? num(rem) : h('div', { class: 'step' }, `${g.log.length + 1} / ${STEPS.length}`));
-    if (st && myTurn()) {
+    if (ui.edit) col.append(...editBox());
+    else if (st && myTurn()) {
       col.append(h('button', { class: 'btn primary', disabled: st[0] === 'pick' && !ui.sel, onclick: () => lockSel() }, st[0] === 'ban' ? (ui.sel ? 'Bannir' : 'Passer') : 'Verrouiller'));
       if (st[0] === 'ban' && ui.sel) col.append(h('button', { class: 'btn', onclick: () => { ui.sel = null; render(); } }, 'Annuler'));
     } else if (st) col.append(h('div', { class: 'hint' }, slots.length ? 'Tour de l\'adversaire' : 'En direct'));
@@ -486,8 +524,9 @@ function renderClock(g, vi, live, st, rem) {
   } else if (g.phase === 'swap') {
     clock.append(s.swap ? num(rem) : h('div', { class: 'step' }, 'Échange'));
     const mine = SIDES.filter(k => ctl(g, k));
-    mine.forEach(k => col.append(h('button', { class: 'btn primary', disabled: g.sr[k], onclick: () => dispatch({ t: 'sready', side: k }) }, g.sr[k] ? 'Ordre validé' : (mine.length > 1 ? 'Valider le côté ' + sideName(k) : 'Valider l\'ordre'))));
-    col.append(h('div', { class: 'hint' }, mine.length ? 'Clique deux champions pour les échanger.' : 'Les équipes remettent leurs champions dans l\'ordre.'));
+    if (ui.edit) col.append(...editBox());
+    else mine.forEach(k => col.append(h('button', { class: 'btn primary', disabled: g.sr[k], onclick: () => dispatch({ t: 'sready', side: k }) }, g.sr[k] ? 'Ordre validé' : (mine.length > 1 ? 'Valider le côté ' + sideName(k) : 'Valider l\'ordre'))));
+    if (!ui.edit) col.append(h('div', { class: 'hint' }, mine.length ? 'Clique deux champions pour les échanger.' : 'Les équipes remettent leurs champions dans l\'ordre.'));
   } else if (g.phase === 'done') {
     if (s.over) {
       const [a, b] = score(s);
@@ -527,7 +566,7 @@ function renderOverlay(g) {
 }
 
 function updateGrid(locked, g) {
-  const used = usedIn(g), q = norm(ui.q), canPick = myTurn();
+  const used = usedIn(g), q = norm(ui.q), canPick = canSelect();
   let shown = 0;
   tiles.forEach(t => {
     const c = BY[t.dataset.id];
@@ -700,7 +739,7 @@ function buildTiles() {
   tiles = CH.map(c => {
     const b = h('button', { class: 'tile', 'data-id': c.id, 'aria-label': c.name, role: 'listitem' }, h('img', { src: c.icon, alt: '', draggable: 'false' }), h('span', { class: 'slash' }));
     b.addEventListener('click', () => select(c.id));
-    b.addEventListener('dblclick', () => { if (myTurn() && !unavailable(c.id)) { ui.sel = c.id; lockSel(); } });
+    b.addEventListener('dblclick', () => { if (canSelect() && !unavailable(c.id)) { ui.sel = c.id; lockSel(); } });
     b.addEventListener('pointerenter', () => { const r = b.getBoundingClientRect(); tip.querySelector('img').src = c.icon; tip.querySelector('span').textContent = c.name; tip.style.display = 'flex'; tip.style.left = Math.min(r.left, innerWidth - 170) + 'px'; tip.style.top = (r.bottom + 6) + 'px'; });
     b.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
     return b;
@@ -712,7 +751,7 @@ document.addEventListener('keydown', e => {
   const typing = /INPUT|TEXTAREA/.test(document.activeElement.tagName);
   if (e.key === '/' && !typing) { e.preventDefault(); searchEl && searchEl.focus(); }
   else if (e.key === 'Enter' && !typing && ui.sel) { e.preventDefault(); lockSel(); }
-  else if (e.key === 'Escape') { if (ui.menu) { ui.menu = false; render(); } else if (ui.sel) { ui.sel = null; render(); } else if (typing) document.activeElement.blur(); }
+  else if (e.key === 'Escape') { if (ui.menu) { ui.menu = false; render(); } else if (ui.edit) { ui.edit = null; ui.sel = null; render(); } else if (ui.sel) { ui.sel = null; render(); } else if (typing) document.activeElement.blur(); }
 });
 
 async function openFromHash() {
