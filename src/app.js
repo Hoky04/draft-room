@@ -169,26 +169,29 @@ function reduce(s0, a, ctx) {
       return { state: s };
     }
     case 'edit': {
-      if (g.phase !== 'draft' && g.phase !== 'swap') return { err: 'phase' };
-      if (!can(slotOf(g, a.side))) return { err: 'droit' };
+      const gi = a.gi != null ? a.gi : s.games.length - 1, gg = s.games[gi];
+      if (!gg || !['draft', 'swap', 'done'].includes(gg.phase)) return { err: 'phase' };
+      if (gi !== s.games.length - 1 && !ctx.boss) return { err: 'droit' };
+      if (!can(slotOf(gg, a.side))) return { err: 'droit' };
       let n = -1, li = -1;
-      for (let i = 0; i < g.log.length; i++) { const [t, sd] = STEPS[i]; if (sd === a.side && t === a.kind) { n++; if (n === a.idx) { li = i; break; } } }
+      for (let i = 0; i < gg.log.length; i++) { const [t, sd] = STEPS[i]; if (sd === a.side && t === a.kind) { n++; if (n === a.idx) { li = i; break; } } }
       if (li < 0) return { err: 'index' };
       const c = a.c || '';
       if (a.kind === 'pick' && !c) return { err: 'champion' };
       if (c && !BY[c]) return { err: 'champion' };
-      if (c && (g.log[li].c === c || g.log.some((x, i) => i !== li && x.c === c) || lockedFor(s, s.games.length - 1).has(c))) return { err: 'indisponible' };
-      g.log[li].c = c;
+      if (c && (gg.log[li].c === c || gg.log.some((x, i) => i !== li && x.c === c) || lockedFor(s, gi).has(c))) return { err: 'indisponible' };
+      gg.log[li].c = c;
       return { state: s };
     }
     case 'undo': {
-      if (!s.solo || !g.log.length || (g.phase !== 'draft' && g.phase !== 'swap')) return { err: 'phase' };
-      g.log.pop(); g.phase = 'draft'; g.sr = { blue: false, red: false }; g.perm = { blue: [0, 1, 2, 3, 4], red: [0, 1, 2, 3, 4] };
+      if (!(s.solo || ctx.boss) || !g.log.length || !['draft', 'swap', 'done'].includes(g.phase) || g.win) return { err: 'phase' };
+      g.log.pop(); g.phase = 'draft'; g.t0 = g.t0 ? now : 0; g.sr = { blue: false, red: false }; g.perm = { blue: [0, 1, 2, 3, 4], red: [0, 1, 2, 3, 4] };
       return { state: s };
     }
     case 'restart': {
-      if (!s.solo) return { err: 'droit' };
+      if (!(s.solo || ctx.boss)) return { err: 'droit' };
       const n = mkGame(); n.blue = g.blue; n.phase = 'ready'; s.games[s.games.length - 1] = n; s.over = false;
+      if (!s.solo) { n.ready = { A: true, B: true }; n.phase = 'draft'; n.t0 = s.timer ? now : 0; }
       return { state: s };
     }
   }
@@ -242,7 +245,9 @@ function saveDB() { try { localStorage.setItem(KEY, JSON.stringify(DB)); } catch
 let ST = null, REV = 0, ENT = null, unsub = null, OFFSET = 0, busy = false, loadErr = '';
 const nowMs = () => Date.now() + OFFSET;
 const mySlots = () => !ENT ? [] : ENT.slot === 'both' ? ['A', 'B'] : (ENT.slot === 'A' || ENT.slot === 'B') ? [ENT.slot] : [];
-const ctx = () => ({ now: nowMs(), slots: mySlots() });
+const isBoss = () => !!ENT && (ENT.mode === 'solo' || ENT.slot === 'A' || ENT.slot === 'both');
+const ctrlSlots = () => isBoss() ? ['A', 'B'] : mySlots();
+const ctx = () => ({ now: nowMs(), slots: ctrlSlots(), boss: isBoss() });
 const mkToken = sl => sl === 'B' ? ENT.tokB : ENT.tokA;
 
 const ui = { view: 'home', sel: null, swapSel: null, hide: false, role: null, q: '', menu: false, setup: false, del: null, filter: 'all', vg: null, expKey: '', edit: null };
@@ -250,7 +255,7 @@ let tiles = [], gridEl = null, searchEl = null;
 
 function afterState() {
   if (ENT) { ENT.cache = ST; saveDB(); }
-  if (ST && ui.edit) { const g = lastG(ST); if ((g.phase !== 'draft' && g.phase !== 'swap') || !ctl(g, ui.edit.side)) ui.edit = null; }
+  if (ST && ui.edit && !canEditAt(ui.edit.gi, ui.edit.side)) ui.edit = null;
   if (ui.sel && (!ST || unavailable(ui.sel) || !canSelect())) ui.sel = null;
   ui.swapSel = null;
 }
@@ -267,7 +272,7 @@ async function dispatch(a) {
       const prev = ST, prevRev = REV;
       setState(r.state); render();
       let res;
-      try { res = await BK.act(ENT.id, mkToken(a.slot && (a.t === 'join' || a.t === 'ready' || a.t === 'side') ? a.slot : mySlots()[0]), prevRev, r.state); }
+      try { res = await BK.act(ENT.id, mkToken(a.slot && (a.t === 'join' || a.t === 'ready' || a.t === 'side') && mkToken(a.slot) ? a.slot : mySlots()[0]), prevRev, r.state); }
       catch (e) { setState(prev, prevRev); loadErr = 'Connexion au serveur impossible. Réessaie.'; render(); return { err: 'reseau' }; }
       if (res && res.ok) { REV = res.rev; return { ok: true }; }
       if (res && res.conflict) { setState(res.state, res.rev); continue; }
@@ -296,9 +301,10 @@ async function openEntry(ent) {
 const lastIdx = () => ST.games.length - 1;
 const viewIdx = () => (ui.vg != null && ui.vg < ST.games.length) ? ui.vg : lastIdx();
 const isLive = () => viewIdx() === lastIdx();
-function ctl(g, side) { return isLive() && g.blue != null && mySlots().includes(slotOf(g, side)); }
+function ctl(g, side) { return isLive() && g.blue != null && ctrlSlots().includes(slotOf(g, side)); }
+function canEditAt(gi, side) { const g = ST.games[gi]; if (!g || g.blue == null || !['draft', 'swap', 'done'].includes(g.phase)) return false; return gi === lastIdx() ? ctrlSlots().includes(slotOf(g, side)) : isBoss(); }
 function curStep() { const g = lastG(ST); return g.phase === 'draft' && g.log.length < STEPS.length ? STEPS[g.log.length] : null; }
-function canSelect() { return !!ST && (myTurn() || (!!ui.edit && isLive())); }
+function canSelect() { return !!ST && (myTurn() || !!ui.edit); }
 function myTurn() { if (!ST) return false; const st = curStep(); return !!st && isLive() && ctl(lastG(ST), st[1]); }
 function unavailable(id) { const gi = viewIdx(), g = ST.games[gi]; return usedIn(g).has(id) || lockedFor(ST, gi).has(id); }
 function remaining(g) {
@@ -314,7 +320,7 @@ function select(id) { if (!canSelect() || unavailable(id)) return; ui.sel = ui.s
 function lockSel(skip) {
   if (ui.edit) {
     const e = ui.edit; if (e.kind === 'pick' && !ui.sel) return;
-    const c = ui.sel || ''; ui.edit = null; ui.sel = null; dispatch({ t: 'edit', side: e.side, kind: e.kind, idx: e.idx, c }); return;
+    const c = ui.sel || ''; ui.edit = null; ui.sel = null; dispatch({ t: 'edit', gi: e.gi, side: e.side, kind: e.kind, idx: e.idx, c }); return;
   }
   const st = curStep(); if (!st || !myTurn()) return;
   const c = skip ? '' : (ui.sel || ''); if (st[0] === 'pick' && !c) return;
@@ -448,12 +454,12 @@ function renderDraft() {
   const banSlot = (k, i) => {
     const id = d.bans[k][i];
     const isNext = st && st[0] === 'ban' && st[1] === k && d.bans[k].length === i;
-    const editing = ui.edit && ui.edit.kind === 'ban' && ui.edit.side === k && ui.edit.idx === i;
+    const editing = ui.edit && ui.edit.gi === vi && ui.edit.kind === 'ban' && ui.edit.side === k && ui.edit.idx === i;
     const played = i < d.bans[k].length;
-    const canEdit = live && played && (g.phase === 'draft' || g.phase === 'swap') && ctl(g, k);
+    const canEdit = played && canEditAt(vi, k);
     const isAct = isNext || editing;
     const cls = 'ban ' + k + (isAct ? ' act' : '') + (id && !(editing && ui.sel) ? ' f' : '') + (canEdit ? ' can' : '');
-    const ev = canEdit ? { role: 'button', tabindex: '0', title: id ? 'Modifier ce ban (' + BY[id].name + ')' : 'Ajouter un ban à la place du passage', onclick: () => { ui.edit = editing ? null : { side: k, kind: 'ban', idx: i }; ui.sel = null; render(); } } : { title: id ? BY[id].name : null };
+    const ev = canEdit ? { role: 'button', tabindex: '0', title: id ? 'Modifier ce ban (' + BY[id].name + ')' : 'Ajouter un ban à la place du passage', onclick: () => { ui.edit = editing ? null : { gi: vi, side: k, kind: 'ban', idx: i }; ui.sel = null; render(); } } : { title: id ? BY[id].name : null };
     if (isAct && ui.sel && canSelect()) return h('div', Object.assign({ class: cls + ' ghost' }, ev), h('img', { src: BY[ui.sel].icon, alt: '' }));
     if (id) return h('div', Object.assign({ class: cls }, ev), h('img', { src: BY[id].icon, alt: BY[id].name }));
     return h('div', Object.assign({ class: cls }, ev));
@@ -480,14 +486,14 @@ function renderDraft() {
     const swapMode = live && g.phase === 'swap' && ctl(g, k);
     const picked = swapMode && ui.swapSel && ui.swapSel.side === k && ui.swapSel.i === i;
     const oi = (g.phase === 'swap' || g.phase === 'done') ? g.perm[k][i] : i;
-    const canEdit = live && !!id && (g.phase === 'draft' || g.phase === 'swap') && ctl(g, k);
-    const editing = ui.edit && ui.edit.kind === 'pick' && ui.edit.side === k && ui.edit.idx === oi;
+    const canEdit = !!id && canEditAt(vi, k);
+    const editing = ui.edit && ui.edit.gi === vi && ui.edit.kind === 'pick' && ui.edit.side === k && ui.edit.idx === oi;
     const el = h('div', { class: `pcard${id ? ' fill' : ''}${isAct || editing ? ' act' : ''}${swapMode ? ' swap' : ''}${picked ? ' swsel' : ''}`,
       onclick: swapMode ? () => swapClick(k, i) : null, title: swapMode ? 'Clique deux champions pour les échanger' : null },
       h('div', { class: 'pn' }, t.players[i] || ROLE_FR[ROLES[i]]),
       h('span', { class: 'rc' }, roleIcon(ROLES[i])));
     if (canEdit) el.append(h('button', { class: 'ed', type: 'button', title: 'Modifier ce pick', 'aria-label': 'Modifier le pick ' + BY[id].name,
-      onclick: e => { e.stopPropagation(); ui.edit = editing ? null : { side: k, kind: 'pick', idx: oi }; ui.sel = null; ui.swapSel = null; render(); },
+      onclick: e => { e.stopPropagation(); ui.edit = editing ? null : { gi: vi, side: k, kind: 'pick', idx: oi }; ui.sel = null; ui.swapSel = null; render(); },
       html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l4-1 11-11-3-3L5 16z"/></svg>' }));
     if (editing && ui.sel) { el.classList.add('ghost', 'fill'); el.append(h('img', { class: 'sp', src: BY[ui.sel].splash, alt: '' }), h('div', { class: 'cn' }, BY[ui.sel].name)); }
     else if (id) el.append(h('img', { class: 'sp', src: BY[id].splash, alt: '' }), h('div', { class: 'cn' }, BY[id].name));
@@ -513,6 +519,7 @@ function renderClock(g, vi, live, st, rem) {
   };
   if (!live) {
     clock.append(h('div', { class: 'step' }, g.win ? 'Victoire ' + teamName(g.win) : 'Sans résultat'));
+    if (ui.edit) col.append(...editBox());
   } else if (g.phase === 'draft') {
     clock.append(s.timer ? num(rem) : h('div', { class: 'step' }, `${g.log.length + 1} / ${STEPS.length}`));
     if (ui.edit) col.append(...editBox());
@@ -532,6 +539,7 @@ function renderClock(g, vi, live, st, rem) {
       const [a, b] = score(s);
       clock.append(h('div', { class: 'step' }, 'Série terminée'), h('div', { class: 'num', style: 'font-size:30px' }, `${a} - ${b}`));
     } else clock.append(h('div', { class: 'step' }, 'Résultat'));
+    if (ui.edit) col.append(...editBox());
     if (slots.length) ['A', 'B'].forEach(k => col.append(h('button', { class: 'btn' + (g.win === k ? ' primary' : ''), onclick: () => dispatch({ t: 'win', gi: vi, w: k }) }, 'Victoire ' + teamName(k))));
   } else clock.append(h('div', { class: 'step' }, '—'));
   clock.append(col);
@@ -620,9 +628,9 @@ function renderMenu() {
     links.length ? h('div', { class: 'sec' }, h('h3', null, 'Liens'), h('div', { style: 'display:flex;flex-direction:column;gap:12px' }, links)) : null,
     h('div', { class: 'sec' }, h('h3', null, 'Games'), h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, gameRows),
       h('div', { class: 'sm', style: 'margin-top:6px' }, 'Le résultat se déclare à la fin de chaque draft, au centre de l\'écran.')),
-    solo ? h('div', { class: 'sec' }, h('h3', null, 'Game en cours'),
+    isBoss() ? h('div', { class: 'sec' }, h('h3', null, 'Game en cours'),
       h('div', { class: 'row' },
-        h('button', { class: 'btn', disabled: !lastG(s).log.length, onclick: () => { ui.sel = null; dispatch({ t: 'undo' }); } }, 'Annuler le dernier choix'),
+        h('button', { class: 'btn', disabled: !lastG(s).log.length || !!lastG(s).win, onclick: () => { ui.sel = null; dispatch({ t: 'undo' }); } }, 'Annuler le dernier choix'),
         h('button', { class: 'btn danger', onclick: () => { ui.sel = null; dispatch({ t: 'restart' }); } }, 'Recommencer la draft'))) : null,
     comp('blue'), comp('red'),
     h('div', { class: 'sec' }, h('h3', null, 'Notes (visibles par toi seul)'), notes),
@@ -733,8 +741,15 @@ function seedExample() {
 /* ---------- démarrage ---------- */
 function buildTiles() {
   gridEl = h('div', { class: 'grid', role: 'list' });
-  searchEl = h('input', { class: 'search', id: 'q', type: 'search', placeholder: 'Rechercher un champion…', autocomplete: 'off', 'aria-label': 'Rechercher un champion' });
+  searchEl = h('input', { class: 'search', id: 'q', type: 'search', placeholder: 'Tape un champion, Entrée pour le choisir…', autocomplete: 'off', 'aria-label': 'Rechercher un champion' });
   searchEl.addEventListener('input', () => { ui.q = searchEl.value; if (ST) updateGrid(lockedFor(ST, viewIdx()), ST.games[viewIdx()]); });
+  searchEl.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !ST || !canSelect()) return;
+    e.preventDefault();
+    if (ui.sel) { lockSel(); return; }
+    const t = tiles.find(x => !x.hidden && !x.classList.contains('off'));
+    if (t) { searchEl.value = ''; ui.q = ''; select(t.dataset.id); searchEl.focus(); }
+  });
   const tip = $('#tip');
   tiles = CH.map(c => {
     const b = h('button', { class: 'tile', 'data-id': c.id, 'aria-label': c.name, role: 'listitem' }, h('img', { src: c.icon, alt: '', draggable: 'false' }), h('span', { class: 'slash' }));
